@@ -14,6 +14,7 @@ import { generateKeyPair, signChallenge, signProof, createPresentationProof, sig
 import { encryptCredentials, decryptCredentials } from './credentials.js';
 import { request, type RequestOptions } from './http.js';
 import { ValidationError, AuthError, NotFoundError, ParafeError, ConflictError, NetworkError, InternalError } from './errors.js';
+import { agentRoles, responsibleParties, sessionPrincipal } from './roles.js';
 import * as jose from 'jose';
 import type {
   Parties,
@@ -63,6 +64,7 @@ import type {
 } from './types.js';
 
 // Re-export everything consumers need
+export type { AccountableRefusal } from './errors.js';
 export { ValidationError, AuthError, ForbiddenError, NotFoundError,
          ConflictError, ExpiredError, RateLimitError, InternalError,
          NetworkError, ParafeError } from './errors.js';
@@ -161,6 +163,8 @@ function toClaimLink(raw: { claim_url: string; code: string; expires_at: string 
 }
 
 function participantView(raw: Record<string, unknown> = {}): import('./types.js').ReceiptParticipant {
+  const principal = sessionPrincipal(raw.principal);
+  const roles = agentRoles(raw.roles);
   return {
     agentId: raw.agent_id as string,
     did: raw.did as string | undefined,
@@ -168,6 +172,8 @@ function participantView(raw: Record<string, unknown> = {}): import('./types.js'
     identityAssurance: raw.identity_assurance as string,
     verificationTier: raw.verification_tier as string | undefined,
     ...(raw.parties ? { parties: raw.parties as Parties } : {}),
+    ...(principal ? { principal } : {}),
+    ...(roles ? { roles } : {}),
   };
 }
 
@@ -706,6 +712,9 @@ export class ParafeClient {
     if (opts.context) {
       body.context = opts.context;
     }
+    if (opts.principal) {
+      body.principal = opts.principal;
+    }
 
     const url = `${this.brokerUrl}/handshake/initiate`;
     const raw = await request<{
@@ -780,13 +789,20 @@ export class ParafeClient {
       mandateRefs: mandateRefs((ct.authorization as { mandate_refs?: unknown } | undefined)?.mandate_refs),
     };
 
-    const session = raw.session as { session_id: string; initiator?: { parties?: Parties }; target?: { parties?: Parties } };
+    type Side = { parties?: Parties; principal?: unknown; roles?: unknown };
+    const session = raw.session as { session_id: string; initiator?: Side; target?: Side };
     return {
       handshakeId: raw.handshake_id,
       sessionId: session.session_id,
       consentToken,
       ...(session.initiator?.parties ? { initiatorParties: session.initiator.parties } : {}),
       ...(session.target?.parties ? { targetParties: session.target.parties } : {}),
+      ...responsibleParties({
+        initiator_principal: session.initiator?.principal,
+        target_principal: session.target?.principal,
+        initiator_roles: session.initiator?.roles,
+        target_roles: session.target?.roles,
+      }),
     };
   }
 
@@ -809,6 +825,9 @@ export class ParafeClient {
 
     if (opts.authorization) {
       body.authorization = opts.authorization;
+    }
+    if (opts.principal) {
+      body.principal = opts.principal;
     }
 
     const url = `${this.brokerUrl}/handshake/initiate`;
@@ -884,9 +903,10 @@ export class ParafeClient {
 
     // The broker checks agent_id since 2026-10-08; check here too, so an older
     // broker (which ignores it) can't pass a token issued for another agent.
+    let claims: Record<string, unknown> = {};
+    try { claims = jose.decodeJwt(opts.consentToken); } catch { /* the broker's answer says it isn't valid */ }
     if (agentId && raw.valid) {
-      let target: unknown;
-      try { target = jose.decodeJwt(opts.consentToken).target_agent_id; } catch { target = undefined; }
+      const target = claims.target_agent_id;
       if (target !== agentId) throw new AuthError(`This consent token was issued for ${String(target)}, not ${agentId}`, 'wrong_audience');
     }
 
@@ -899,6 +919,8 @@ export class ParafeClient {
       reason: raw.reason,
       keyBound: raw.key_bound,
       proofVerified: raw.proof_verified,
+      // The broker just vouched for this token, so its claims are authentic.
+      ...(raw.valid ? responsibleParties(claims) : {}),
     };
   }
 
@@ -987,6 +1009,7 @@ export class ParafeClient {
       tokenId: payload.jti,
       ...(payload.initiator_parties ? { initiatorParties: payload.initiator_parties as Parties } : {}),
       ...(payload.target_parties ? { targetParties: payload.target_parties as Parties } : {}),
+      ...responsibleParties(payload),
     };
   }
 

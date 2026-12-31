@@ -8,6 +8,7 @@ Official Node.js/TypeScript SDK for the Parafe Trust Broker. Published on npm as
 - `src/http.ts` — HTTP client with retry logic (502/503/504), exponential backoff, AbortController timeouts.
 - `src/crypto.ts` — Agent key generation (Ed25519 or P-256; SPKI DER public, PKCS8 DER private), challenge signing, proof-of-possession JWTs (`signProof`, `createPresentationProof`).
 - `src/credentials.ts` — Credential encryption at rest via AES-256-GCM. Save/load from disk.
+- `src/roles.ts` — Broker SPEC-005 views: session principal, provider, deployer, accountable party.
 - `src/errors.ts` — Error class hierarchy (`ParafeError` → `AuthError`, `ForbiddenError`, `NotFoundError`, etc.).
 - `src/types.ts` — TypeScript type definitions for all broker API types.
 - `tests/` — Jest. `client.test.ts` is the integration suite (needs a running broker, `PARAFE_TEST_BROKER_URL`); the rest are unit tests (`npm run test:unit` runs ten of them; `ap2-mandates.test.ts`, which stubs fetch, runs only with `npm test`).
@@ -32,6 +33,7 @@ npm test               # All Jest tests, including the integration suite (needs 
 - **Receipts are JWS (0.4.0)** — `SessionReceipt.receipt` is the evidence; the rest is decoded from it. Never rebuild or re-serialize a receipt.
 - **Action receipts (0.6.0)** — `signActionReceipt` signs with the agent key (`kid` = the credential's, `<agent DID>#keys-N`; the DID comes from the SD-JWT credential, else the agent's DID document); `fileActionReceipt` treats a 409 `duplicate_receipt` as success (`duplicate: true`, the original acknowledgment). `recordAction` (`/interaction/record`) always fails: the broker answers 410 since 2026-09-30.
 - **Key rotation (0.15.0)** — `rotateKey()` (broker SPEC-006): the agent itself (credential + PoP from the current key) or, with an API key, its manager; the body carries `new_public_key` and `new_key_proof` (a PoP signed by the new key, claims htm, htu, agent_id). Not retried. A rotated loaded agent's key and credential are replaced in memory and in its credential file. Receipts are signed with the credential's `kid` (`agentKid()`), `#keys-1` for a credential that has none.
+- **Who is responsible (0.16.0)** — broker SPEC-005: `src/roles.ts` turns the token's and receipt's `*_principal` / `*_roles` into camelCase views (`initiatorPrincipal`, `initiatorRoles.accountableParty`, …); a malformed one reads as absent. `verifyConsent()` returns them from the decoded token only when the broker says it is valid. `ForbiddenError.principal` / `.accountable` carry the broker's refusal details.
 - **Retry logic** — `http.ts` retries on 502/503/504 and network errors or timeouts with exponential backoff (200ms * 2^attempt). 4xx and 500 fail immediately. A `Parafe-PoP` is single use, so every request that carries one also passes `refreshHeaders` and each retry is signed again (P-49); keep that for new credential-authenticated methods. Such a request that changes state (not GET) is retried only after a 502/503 or a connection that never opened: after a timeout, a dropped connection or a 504 the broker may have run it.
 
 ## When Making Changes
