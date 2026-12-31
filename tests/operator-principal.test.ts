@@ -156,6 +156,7 @@ describe('who is responsible for the other agent (SPEC-005)', () => {
       { initiator_principal: 'claimed', initiator_roles: { provider: null, deployer: null, accountable_party: {} } },
       // A malformed provider must not read as "no provider".
       { initiator_principal: { level: 'claimed', domain: ['clinic.example'] }, initiator_roles: { provider: { origin: 'https://blocked.example' }, deployer: null, accountable_party: none } },
+      { initiator_principal: { level: 'vouched', vouched_by: 'org' } },
       { initiator_roles: { provider: null, deployer: { type: 'org', id: 'prf_org_1', domain: ['clinic.example'] }, accountable_party: none } },
     ]) {
       const r = await client.verifyConsentLocally(await token(c), jwks);

@@ -22,6 +22,7 @@ function party<T>(raw: unknown, required: string[]): T | undefined {
 }
 
 export function sessionPrincipal(raw: unknown): SessionPrincipal | undefined {
+  if (isObject(raw) && raw.vouched_by != null && !party(raw.vouched_by, ['type'])) return undefined;
   return party<SessionPrincipal>(raw, ['level']);
 }
 
