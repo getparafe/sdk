@@ -77,6 +77,17 @@ export interface ScopePolicy {
   minimum_verification_tier?: 'unverified' | 'email_verified' | 'domain_verified' | 'org_verified';
   /** Require the initiator to prove it holds its key ('pop'), not just show its credential. */
   minimum_initiator_proof?: 'pop' | 'credential';
+  /** How strongly it must be proven who the initiator acts for (broker SPEC-005). Refused with `principal_insufficient`. */
+  minimum_principal_level?: PrincipalLevel;
+  /** How well Parafé must know the organization or company responsible for the initiator. Refused with `accountable_insufficient`. */
+  minimum_accountable_level?: AccountableLevel;
+  /** Only agents an organization uses for its own work. Refused with `deployer_required`. */
+  require_deployer?: boolean;
+  /** Only agents of these organizations (Parafé org IDs). Refused with `deployer_not_allowed`. */
+  allowed_deployers?: string[];
+  /** Only, or no, agents made by these companies (signing origins or Parafé provider IDs). Refused with `provider_not_allowed`. */
+  allowed_providers?: string[];
+  blocked_providers?: string[];
   /** Floors on the initiator's reputation signals (broker B18). Refused with `tenure_insufficient` etc. */
   minimum_tenure_days?: number;
   /** 0 to 1. Sessions closed / sessions started (0 with no history). */
@@ -105,6 +116,95 @@ export type ScopePolicies = Record<string, ScopePolicy>;
 export interface Parties {
   operator: { type: 'personal' | 'org'; id?: string } | null;
   principal: { type: 'personal' | 'org' | 'external'; id?: string; ref?: string } | null;
+}
+
+/**
+ * Broker SPEC-005: how strongly it is proven who an agent acts for, weakest first:
+ * `none` (nobody named) < `stated` (the agent says so, no proof) < `vouched` (its
+ * operator says so) < `claimed` (the person or org approved the agent with their
+ * own Parafé account) < `approved` (they approved this action, through an AP2
+ * mandate the broker checked). Parafé may add levels: treat one you don't know
+ * as not meeting your requirement.
+ */
+export type PrincipalLevel = 'none' | 'stated' | 'vouched' | 'claimed' | 'approved' | (string & {});
+
+/** Broker SPEC-005: who an agent acts for in one session. A person is shown by type and level only, never by an ID or name. */
+export interface SessionPrincipal {
+  /** `external`: one of a platform's users. `stated`: only named by the agent. null: nobody. */
+  type: 'personal' | 'org' | 'external' | 'stated' | (string & {}) | null;
+  /** An org's Parafé ID. */
+  id?: string;
+  /** An org's web domain, once it has proved it. */
+  domain?: string;
+  /** `external`: the platform's opaque reference for its user. `stated`: whatever the agent wrote (not checked). */
+  ref?: string;
+  level: PrincipalLevel;
+  /** How it is known: the operator registered it, the principal claimed or registered the agent, or the agent stated it. */
+  method: 'operator' | 'claim' | 'registered' | 'stated' | (string & {}) | null;
+  /** Level `vouched`: who says so. */
+  vouchedBy?: { type: string; id?: string; domain?: string };
+  /** Level `approved`: what shows it. */
+  approvedBy?: 'ap2_mandate' | (string & {});
+}
+
+/**
+ * Broker SPEC-005: how well Parafé knows the party responsible for an agent,
+ * weakest first: `none` (nobody is) < `recognised` (a provider known only by its
+ * signature) < `registered` (a Parafé account) < `domain_verified` (it proved its
+ * web domain) < `verified` (Parafé checked it). Treat a level you don't know as
+ * not meeting your requirement.
+ */
+export type AccountableLevel = 'none' | 'recognised' | 'registered' | 'domain_verified' | 'verified' | (string & {});
+
+/** Broker SPEC-005: the company that makes an agent. */
+export interface AgentProvider {
+  /** How it is known: its signature on the registration, its org's account, or as the operator that registered the agent for its user. */
+  source: 'signature' | 'org' | 'operator' | (string & {});
+  id?: string;
+  /** Only a name Parafé set or checked. */
+  name?: string;
+  /** The origin whose key signed the registration. */
+  origin?: string;
+  type?: 'org' | (string & {});
+  orgId?: string;
+  tier?: string;
+  level: AccountableLevel;
+  /** `active`, or a status that means Parafé no longer accepts it: then it isn't the accountable party. */
+  status: string;
+  /** Its web domain, once proved. */
+  domain?: string;
+}
+
+/** Broker SPEC-005: the organization using an agent for its own work. */
+export interface AgentDeployer {
+  type: 'org' | (string & {});
+  id: string;
+  tier: string;
+  /** Its web domain, once proved. */
+  domain?: string;
+}
+
+/** Broker SPEC-005: who is responsible for an agent: its deployer, else its provider, else nobody (`role: null`, level `none`). */
+export interface AccountableParty {
+  role: 'deployer' | 'provider' | (string & {}) | null;
+  level: AccountableLevel;
+  type?: string;
+  id?: string;
+  tier?: string;
+  /** Its web domain, once proved: the way to tell which organization it is. */
+  domain?: string;
+  /** A provider: false when Parafé knows it only by its signature. */
+  enrolled?: boolean;
+  /** A provider's name, only when Parafé set or checked it. */
+  name?: string;
+  /** A provider's signing origin. */
+  origin?: string;
+}
+
+export interface AgentRoles {
+  provider: AgentProvider | null;
+  deployer: AgentDeployer | null;
+  accountableParty: AccountableParty;
 }
 
 export interface RegisterOptions {
@@ -232,6 +332,13 @@ export interface HandshakeOptions {
   permissions: string[];
   authorization?: Authorization;
   context?: Record<string, unknown>;
+  /**
+   * Who your agent acts for in this session, when Parafé doesn't know: your own opaque
+   * reference (at most 200 characters; no personal details, the other agent sees it).
+   * Nothing proves it, so it counts as level `stated`. Leave it out for an agent a person
+   * or organization registered or claimed: another principal is refused (`principal_mismatch`).
+   */
+  principal?: { ref: string };
 }
 
 export interface HandshakeResult {
@@ -283,6 +390,12 @@ export interface CompleteHandshakeResult {
   /** Who runs each agent and who it acts for (broker SPEC-002). */
   initiatorParties?: Parties;
   targetParties?: Parties;
+  /** Broker SPEC-005: who each agent acts for in this session, and how strongly that is proven. */
+  initiatorPrincipal?: SessionPrincipal;
+  targetPrincipal?: SessionPrincipal;
+  /** Broker SPEC-005: the company that makes each agent, the organization using it, and which of them is responsible for it. */
+  initiatorRoles?: AgentRoles;
+  targetRoles?: AgentRoles;
 }
 
 // ── escalateScope() ──
@@ -293,6 +406,8 @@ export interface EscalateScopeOptions {
   scope: string;
   permissions: string[];
   authorization?: Authorization;
+  /** As in `handshake()`: who your agent acts for, when Parafé doesn't know. */
+  principal?: { ref: string };
 }
 
 export interface EscalateScopeResult {
@@ -327,6 +442,12 @@ export interface VerifyConsentResult {
   keyBound?: boolean;
   /** A presentation proof was sent and checked. */
   proofVerified?: boolean;
+  /** On a valid token (broker SPEC-005): who each agent acts for in this session, and how strongly that is proven. */
+  initiatorPrincipal?: SessionPrincipal;
+  targetPrincipal?: SessionPrincipal;
+  /** Broker SPEC-005: the company that makes each agent, the organization using it, and which of them is responsible for it. */
+  initiatorRoles?: AgentRoles;
+  targetRoles?: AgentRoles;
 }
 
 // ── recordAction() ──
@@ -482,6 +603,10 @@ export interface ReceiptParticipant {
   verificationTier?: string;
   /** Who runs the agent and who it acts for (broker SPEC-002). */
   parties?: Parties;
+  /** Who it acted for, as of the session's start (broker SPEC-005; receipts since 2026-10-30). */
+  principal?: SessionPrincipal;
+  /** Its provider, deployer and accountable party, as of the session's start (broker SPEC-005). */
+  roles?: AgentRoles;
 }
 
 export interface ReceiptConsentToken {
@@ -575,6 +700,12 @@ export interface VerifyConsentLocalResult {
   /** Who runs each agent and who it acts for (broker SPEC-002). */
   initiatorParties?: Parties;
   targetParties?: Parties;
+  /** Broker SPEC-005: who each agent acts for in this session, and how strongly that is proven. */
+  initiatorPrincipal?: SessionPrincipal;
+  targetPrincipal?: SessionPrincipal;
+  /** Broker SPEC-005: the company that makes each agent, the organization using it, and which of them is responsible for it. */
+  initiatorRoles?: AgentRoles;
+  targetRoles?: AgentRoles;
 }
 
 // ── getPublicKey() / getJwks() ──

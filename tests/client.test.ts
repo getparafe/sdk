@@ -570,6 +570,49 @@ describe('Self-registered agents and claim links (Phase 1.5)', () => {
   });
 });
 
+describe('who is responsible for the other agent (broker SPEC-005)', () => {
+  test('a stated principal, a claimed one, and refusals when nobody is responsible', async () => {
+    const shop = makeClient();
+    const { agentId } = await shop.register({
+      name: uniqueName('sdk-shop'), type: 'enterprise', principalName: 'SDK Test Suite',
+      scopePolicies: {
+        menu: { permissions: ['read'], minimum_principal_level: 'stated' },
+        order: { permissions: ['buy'], minimum_principal_level: 'claimed' },
+        wholesale: { permissions: ['buy'], minimum_accountable_level: 'registered' },
+      },
+    });
+    const complete = async (from: ParafeClient, principal?: { ref: string }) => {
+      const hs = await from.handshake({ targetAgentId: agentId, scope: 'menu', permissions: ['read'], principal });
+      return shop.completeHandshake({ handshakeId: hs.handshakeId, challengeNonce: hs.challengeForTarget });
+    };
+
+    const anonymous = new ParafeClient({ brokerUrl: BROKER_URL, timeout: 15_000, retries: 1 });
+    await anonymous.register({ type: 'personal' });
+    const nobody = { provider: null, deployer: null, accountableParty: { role: null, level: 'none' } };
+    const stated = await complete(anonymous, { ref: 'guest-7' });
+    expect(stated).toMatchObject({ initiatorPrincipal: { type: 'stated', ref: 'guest-7', level: 'stated' }, initiatorRoles: nobody, targetPrincipal: { type: 'personal', level: 'claimed' } });
+
+    const order = await anonymous.handshake({ targetAgentId: agentId, scope: 'order', permissions: ['buy'] }).catch((e) => e);
+    expect(order).toBeInstanceOf(ForbiddenError);
+    expect(order).toMatchObject({ code: 'principal_insufficient', principal: { required: 'claimed', actual: 'none' } });
+    expect(order.principal.levels).toContain('claimed');
+    expect(order.claim?.url).toContain('/claim?code=');
+    const wholesale = await anonymous.handshake({ targetAgentId: agentId, scope: 'wholesale', permissions: ['buy'] }).catch((e) => e);
+    expect(wholesale).toMatchObject({ code: 'accountable_insufficient', accountable: { ...nobody, required: 'registered' } });
+
+    // An agent registered with a person's API key acts for that person.
+    const mine = makeClient();
+    await mine.register({ name: uniqueName('sdk-mine'), type: 'personal', principalName: 'SDK Test Suite' });
+    const { consentToken, sessionId } = await complete(mine);
+    const claimed = { type: 'personal', level: 'claimed', method: 'registered' };
+    expect((await shop.verifyConsentLocally(consentToken.token)).initiatorPrincipal).toEqual(claimed);
+    expect((await shop.verifyConsent({ consentToken: consentToken.token, action: 'read', sessionId })).initiatorPrincipal).toEqual(claimed);
+    const receipt = await shop.closeSession(sessionId);
+    expect(receipt.participants.initiator).toMatchObject({ principal: claimed, roles: { accountableParty: { level: 'none' } } });
+    await expect(complete(mine, { ref: 'someone-else' })).rejects.toMatchObject({ code: 'principal_mismatch' });
+  });
+});
+
 describe('Error handling', () => {
   test('register() with invalid agent_name throws ValidationError', async () => {
     const client = makeClient();

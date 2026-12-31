@@ -10,7 +10,7 @@ import { rm } from 'node:fs/promises';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
 import { jest } from '@jest/globals';
 import * as jose from 'jose';
-import { ParafeClient, ForbiddenError } from '../src/index.js';
+import { ParafeClient, ForbiddenError, decodeReceipt } from '../src/index.js';
 import { mapBrokerError } from '../src/errors.js';
 import { encryptCredentials } from '../src/credentials.js';
 import type { StoredCredentials } from '../src/types.js';
@@ -106,5 +106,104 @@ describe('operator and principal (SPEC-002)', () => {
     expect(s).not.toHaveProperty('principalEmail');
     expect(s).not.toHaveProperty('principalEmailVerified');
     expect(s).not.toHaveProperty('ownerEmail');
+  });
+});
+
+describe('who is responsible for the other agent (SPEC-005)', () => {
+  const clinic = { type: 'org', id: 'prf_org_clinic', tier: 'domain_verified', domain: 'clinic.example' };
+  const raw = {
+    principal: { type: 'external', ref: 'u42', level: 'vouched', method: 'operator', vouched_by: { type: 'org', id: 'prf_org_p', domain: 'platform.example' } },
+    roles: {
+      provider: { source: 'org', id: 'prf_prov_p', org_id: 'prf_org_p', type: 'org', tier: 'domain_verified', level: 'registered', status: 'active', domain: 'platform.example' },
+      deployer: null,
+      accountable_party: { role: 'provider', id: 'prf_prov_p', level: 'domain_verified', enrolled: true, domain: 'platform.example' },
+    },
+    targetPrincipal: { type: 'org', id: clinic.id, level: 'claimed', method: 'registered', domain: clinic.domain },
+    targetRoles: { provider: null, deployer: clinic, accountable_party: { role: 'deployer', level: 'domain_verified', ...clinic } },
+  };
+  const expected = {
+    initiatorPrincipal: { type: 'external', ref: 'u42', level: 'vouched', method: 'operator', vouchedBy: { type: 'org', id: 'prf_org_p', domain: 'platform.example' } },
+    targetPrincipal: raw.targetPrincipal,
+    initiatorRoles: {
+      provider: { source: 'org', id: 'prf_prov_p', orgId: 'prf_org_p', type: 'org', tier: 'domain_verified', level: 'registered', status: 'active', domain: 'platform.example' },
+      deployer: null,
+      accountableParty: raw.roles.accountable_party,
+    },
+    targetRoles: { provider: null, deployer: clinic, accountableParty: { role: 'deployer', level: 'domain_verified', ...clinic } },
+  };
+  const claims = { initiator_principal: raw.principal, target_principal: raw.targetPrincipal, initiator_roles: raw.roles, target_roles: raw.targetRoles };
+
+  const broker = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwks = { keys: [{ ...(broker.publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string; y: string }), kid: 'b1', alg: 'ES256' }] };
+  const token = (extra: Record<string, unknown>) =>
+    new jose.SignJWT({ token_type: 'consent', scope: 's', permissions: ['read'], exclusions: [], session_id: 'sess_1', sub: 'prf_agent_other', target_agent_id: CREDS.agentId, ...extra })
+      .setProtectedHeader({ alg: 'ES256', kid: 'b1' }).setIssuer('parafe-trust-broker').setIssuedAt().setExpirationTime('5m').sign(broker.privateKey);
+
+  it('verifyConsentLocally() returns them from a verified token, and refuses a changed one', async () => {
+    const client = await clientWithCredentials();
+    const jwt = await token(claims);
+    expect(await client.verifyConsentLocally(jwt, jwks)).toMatchObject({ valid: true, ...expected });
+    const [h, p, sig] = jwt.split('.');
+    const forged = Buffer.from(Buffer.from(p, 'base64url').toString().replaceAll('platform.example', 'someone.example')).toString('base64url');
+    await expect(client.verifyConsentLocally(`${h}.${forged}.${sig}`, jwks)).rejects.toMatchObject({ code: 'invalid_signature' });
+  });
+
+  it('a claim that is missing or malformed reads as absent', async () => {
+    const client = await clientWithCredentials();
+    for (const c of [{}, { initiator_principal: 'claimed', initiator_roles: { provider: null, deployer: null, accountable_party: {} } }]) {
+      const r = await client.verifyConsentLocally(await token(c), jwks);
+      expect(r.valid).toBe(true);
+      expect(r).not.toHaveProperty('initiatorPrincipal');
+      expect(r).not.toHaveProperty('initiatorRoles');
+    }
+  });
+
+  it('verifyConsent() returns them only when the broker says the token is valid', async () => {
+    const client = await clientWithCredentials();
+    const consentToken = await token(claims);
+    respond = () => ({ status: 200, body: { valid: true, permitted: true, action: 'read', session_id: 'sess_1' } });
+    expect(await client.verifyConsent({ consentToken, action: 'read', sessionId: 'sess_1' })).toMatchObject({ valid: true, ...expected });
+    respond = () => ({ status: 200, body: { valid: false, permitted: false, action: 'read', session_id: 'sess_1' } });
+    expect(await client.verifyConsent({ consentToken, action: 'read', sessionId: 'sess_1' })).not.toHaveProperty('initiatorRoles');
+  });
+
+  it('completeHandshake() returns them, and decodeReceipt() has them per participant', async () => {
+    respond = () => ({ status: 200, body: {
+      handshake_id: 'hs_1',
+      session: { session_id: 'sess_1', initiator: { principal: raw.principal, roles: raw.roles }, target: { principal: raw.targetPrincipal, roles: raw.targetRoles } },
+      consent_token: { token: 't', scope: 's', permissions: [], exclusions: [], authorization: { modality: 'autonomous' }, session_id: 'sess_1', issued_at: '', expires_at: '' },
+    } });
+    const client = await clientWithCredentials();
+    expect(await client.completeHandshake({ handshakeId: 'hs_1', challengeNonce: 'ab'.repeat(32) })).toMatchObject(expected);
+
+    const receipt = await new jose.SignJWT({ participants: { initiator: { agent_id: 'a', principal: raw.principal, roles: raw.roles }, target: { agent_id: 'b' } } })
+      .setProtectedHeader({ alg: 'ES256' }).sign(broker.privateKey);
+    const { initiator, target } = decodeReceipt(receipt).participants;
+    expect(initiator).toMatchObject({ principal: expected.initiatorPrincipal, roles: expected.initiatorRoles });
+    expect(target).not.toHaveProperty('roles');
+  });
+
+  it('handshake() and escalateScope() send who the agent acts for, only when given', async () => {
+    const client = await clientWithCredentials();
+    respond = () => ({ status: 200, body: { handshake_id: 'hs_1', session_id: 'sess_1', consent_token: { token: 't', authorization: { modality: 'autonomous' } } } });
+    const base = { targetAgentId: 'prf_agent_t', scope: 's', permissions: ['read'] };
+    await client.handshake({ ...base, principal: { ref: 'u42' } });
+    await client.escalateScope({ ...base, sessionId: 'sess_1', principal: { ref: 'u42' } });
+    await client.handshake(base);
+    expect(calls.map((c) => JSON.parse(c.body as string).principal)).toEqual([{ ref: 'u42' }, { ref: 'u42' }, undefined]);
+  });
+
+  it('a refusal says what the scope requires and who is responsible for the agent', () => {
+    const levels = ['none', 'stated', 'vouched', 'claimed', 'approved'];
+    const p = mapBrokerError(403, { error: 'principal_insufficient', message: 'm', required_principal_level: 'claimed', principal_level: 'none', principal_levels: levels, claim: CLAIM }) as ForbiddenError;
+    expect(p).toMatchObject({ code: 'principal_insufficient', principal: { required: 'claimed', actual: 'none', levels }, claim: { code: CLAIM.code } });
+    expect(p.accountable).toBeUndefined();
+
+    const a = mapBrokerError(403, { error: 'accountable_insufficient', message: 'm', required_accountable_level: 'verified', accountable_level: 'domain_verified', accountable_levels: ['none', 'verified'], ...raw.targetRoles }) as ForbiddenError;
+    expect(a.accountable).toEqual({ ...expected.targetRoles, required: 'verified', levels: ['none', 'verified'] });
+
+    const d = mapBrokerError(403, { error: 'deployer_not_allowed', message: 'm', allowed_deployers: ['prf_org_other'], ...raw.targetRoles }) as ForbiddenError;
+    expect(d.accountable).toEqual({ ...expected.targetRoles, allowedDeployers: ['prf_org_other'] });
+    expect((mapBrokerError(403, { error: 'forbidden', message: 'm' }) as ForbiddenError).accountable).toBeUndefined();
   });
 });

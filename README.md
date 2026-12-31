@@ -59,7 +59,9 @@ await initiator.register({ name: 'my-initiator', type: 'personal', principalName
 await target.register({ name: 'my-target', type: 'personal', principalName: 'Me', scopePolicies: { /* ... */ } });
 ```
 
-Scope policies are enforced. The example above requires `minimum_verification_tier: 'email_verified'`, so a brand-new, unverified account will get `403 tier_insufficient` on `handshake()`. Verify your email in the [Developer Portal](https://platform.parafe.ai), then call `renewCredential(agentId)` so the agent picks up the new tier (reason `tier_changed`), or leave out `minimum_verification_tier` while you experiment.
+Scope policies are enforced. The example above requires `minimum_verification_tier: 'email_verified'`. An agent you register with your API key has it, because every Parafé account has a verified email. An agent registered without a key doesn't, until a person claims it: its `handshake()` gets `403 tier_insufficient`.
+
+A policy can also say who must be responsible for the other agent (0.16.0): see [Who is responsible for the other agent](#who-is-responsible-for-the-other-agent).
 
 A policy can also set floors on the initiator's reputation signals (0.6.0): `minimum_tenure_days`, `minimum_session_completion_rate` (0–1), `maximum_denied_requests_30d`, `minimum_unique_counterparties`, `minimum_handshake_success_rate` (0–1). A handshake below one is refused with its own code (`tenure_insufficient`, `completion_rate_insufficient`, `denied_requests_exceeded`, `counterparties_insufficient`, `handshake_success_rate_insufficient`) and `ForbiddenError.reputation` says which signal and by how much. Rates are 0 for an agent with no history. These numbers count dealings with any agent, so an operator can build them up with agents it runs itself (or from a second free account): pair a floor with a minimum verification tier. Counting only agents from platforms Parafé has verified is planned.
 
@@ -169,6 +171,14 @@ const escalated = await parafe.escalateScope({
   }),
 });
 ```
+
+## New in 0.16.0
+
+Additive. Broker SPEC-005 (api.parafe.ai since 2026-10-30): the results say who is responsible for each agent. See [Who is responsible for the other agent](#who-is-responsible-for-the-other-agent).
+
+- `completeHandshake()`, `verifyConsent()` and `verifyConsentLocally()` return `initiatorPrincipal`, `targetPrincipal`, `initiatorRoles` and `targetRoles`; receipts carry each participant's `principal` and `roles`.
+- `ScopePolicy` gains `minimum_principal_level`, `minimum_accountable_level`, `require_deployer`, `allowed_deployers`, `allowed_providers` and `blocked_providers`, and a refusal's `ForbiddenError` has `principal` or `accountable`.
+- `handshake()` and `escalateScope()` take `principal: { ref }`.
 
 ## New in 0.15.0
 
@@ -343,6 +353,39 @@ const agent = await parafe.register({
 - Agent names are unique per (your account, ref), so every user can have an `assistant-…` of the same name.
 - The agent starts `unverified` (a platform's word about its user carries no tier). The person can claim it with a claim link (`createClaimLink()`): it then acts for them, at their tier, and you still run it. They can see it in their portal and disconnect it, which takes it back to your reference, `unverified`.
 
+## Who is responsible for the other agent
+
+A verified consent token says, for each side, who the agent acts for in this session and who is responsible for it (0.16.0):
+
+```typescript
+const { valid, initiatorPrincipal, initiatorRoles } = await parafe.verifyConsentLocally(consentToken);
+initiatorRoles?.accountableParty;
+// { role: 'deployer', type: 'org', id: 'prf_org_…', level: 'domain_verified', tier: 'domain_verified', domain: 'clinic.example' }
+initiatorPrincipal;
+// { type: 'org', id: 'prf_org_…', level: 'claimed', method: 'registered', domain: 'clinic.example' }
+```
+
+- **Accountable party:** the organization using the agent for its own work (the *deployer*), otherwise the company that makes the agent (the *provider*), otherwise nobody (`role: null`). Levels, weakest first: `none`, `recognised` (known only by its signature), `registered` (a Parafé account), `domain_verified` (it proved its web domain), `verified` (Parafé checked it).
+- **Principal:** who the agent acts for. Levels, weakest first: `none`, `stated` (the agent says so, no proof), `vouched` (the platform that registered the agent says so), `claimed` (the person or organization registered or approved the agent with their own Parafé account), `approved` (they approved this action, through an AP2 mandate the broker checked). A person is shown by type and level only: no name, email or ID.
+- **`domain`** is there only when the organization proved it: use it to tell which organization it is.
+- The accountable party only ever names an organization or company. For a person's own agent, read the principal.
+- Parafé may add levels: treat a missing field or a level you don't know as not meeting your requirement.
+
+`completeHandshake()` and `verifyConsent()` return the same fields, and a receipt has each participant's `principal` and `roles` as they were when the session started.
+
+To require it, set it per scope, and the broker refuses handshakes that don't meet it:
+
+```typescript
+scopePolicies: {
+  'place-order': { permissions: ['create_order'], minimum_principal_level: 'claimed' },
+  'wholesale-order': { permissions: ['create_order'], minimum_accountable_level: 'domain_verified' },
+}
+```
+
+`require_deployer`, `allowed_deployers` (Parafé org IDs), `allowed_providers` and `blocked_providers` (signing origins or Parafé provider IDs) narrow it further. A refused initiator gets a `ForbiddenError`: `principal` on `principal_insufficient`, and `accountable` on `accountable_insufficient`, `deployer_required`, `deployer_not_allowed` and `provider_not_allowed`.
+
+An agent nobody has claimed can state who it acts for: `handshake({ …, principal: { ref: 'your-reference' } })`. Nothing proves it, so it counts as `stated`. Use an opaque reference, not personal details: the other agent sees it.
+
 ## Self-registered agents and claim links
 
 An agent can register with no API key: a personal assistant running on a platform, say. It starts `self_registered` and `unverified`, with no operator or principal. To be trusted by services that require more, it asks the person it acts for to claim it. That person opens a link, signs in to the Parafé portal (or creates an account), and approves. No secret passes through the AI. Approval needs a signed-in Parafé session, and until passkeys ship that is all it needs: software driving the person's signed-in browser could approve too (Parafé security finding S-63). The person is emailed on every claim and can revoke the agent from the portal. Read `claimed` as "a signed-in Parafé account approved this agent", not as proof of a fresh human step.
@@ -446,6 +489,10 @@ try {
   if (err instanceof ForbiddenError && err.reputation) {
     // Refused by a reputation floor in the target's scope policy (0.6.0), e.g.
     // err.code 'tenure_insufficient', err.reputation { signal: 'tenure_days', required: 30, actual: 2 }
+  }
+  if (err instanceof ForbiddenError && err.principal) {
+    // Refused because it isn't proven strongly enough who your agent acts for (0.16.0), e.g.
+    // err.principal { required: 'claimed', actual: 'none', levels: [...] }; err.claim when a person can claim it
   }
   if (err instanceof RateLimitError) {
     // Back off and retry
