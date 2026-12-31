@@ -5,11 +5,13 @@
  * Set PARAFE_TEST_BROKER_URL to point at your local or remote broker.
  * Default: http://localhost:3000
  *
- * No API key is needed — the tests create a fresh org and developer
- * at the start of each run via POST /auth/signup.
+ * No API key is needed — the tests create a fresh account at the start of
+ * each run via /auth/signup. The broker emails a code before an account exists;
+ * one started with PARAFE_TEST_SIGNUP_CODE (staging, local) accepts that code
+ * for @example.com addresses. Set the same value here if it isn't 000000.
  *
  * Run the broker locally first:
- *   cd ../broker && npm start
+ *   cd ../broker && PARAFE_TEST_SIGNUP_CODE=000000 npm start
  *
  * Then:
  *   npm run test:integration
@@ -27,28 +29,34 @@ import {
 const BROKER_URL =
   process.env.PARAFE_TEST_BROKER_URL ?? 'http://localhost:3000';
 
+const SIGNUP_CODE = process.env.PARAFE_TEST_SIGNUP_CODE ?? '000000';
+
 const RUN_ID = Date.now().toString(36);
 let API_KEY = '';
 
 // ─── Bootstrap ───────────────────────────────────────────────────────────────
 
 async function bootstrapTestApiKey(brokerUrl: string): Promise<string> {
-  const res = await fetch(`${brokerUrl}/auth/signup`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      org_name: `SDK Test ${RUN_ID}`,
-      email: `sdk-test-${RUN_ID}@example.com`,
-      password: `sdk-test-password-${RUN_ID}`,
-      name: 'SDK Test Developer',
-    }),
+  const step = async <T>(path: string, body: object): Promise<T> => {
+    const res = await fetch(`${brokerUrl}/auth/signup/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const answer = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(`Test bootstrap failed: could not create test account on ${brokerUrl} (${path}: ${res.status}): ${JSON.stringify(answer)}`);
+    }
+    return answer as T;
+  };
+  const { challenge_id } = await step<{ challenge_id: string }>('email-code', { email: `sdk-test-${RUN_ID}@example.com` });
+  const { signup_id } = await step<{ signup_id: string }>('verify-email', { challenge_id, code: SIGNUP_CODE });
+  const { api_key } = await step<{ api_key: { key: string } }>('password', {
+    signup_id,
+    name: 'SDK Test Developer',
+    password: `sdk-test-password-${RUN_ID}`,
   });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(`Test bootstrap failed: could not create test account on ${brokerUrl} (${res.status}): ${JSON.stringify(body)}`);
-  }
-  const body = await res.json() as { api_key: { key: string } };
-  return body.api_key.key;
+  return api_key.key;
 }
 
 beforeAll(async () => {
