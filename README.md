@@ -172,6 +172,13 @@ const escalated = await parafe.escalateScope({
 });
 ```
 
+## New in 0.17.0
+
+Additive. The request authorization flow (Parafé SPEC-005 part 7; api.parafe.ai since 2026-12-31): a scope can require the person responsible for the other agent to authorize the request themselves, on Parafé's page. See [When the person must authorize the request](#when-the-person-must-authorize-the-request).
+
+- `minimum_principal_level` takes `authorized_password`, `authorized_2fa` and `authorized_passkey`. A consent token's `initiatorPrincipal` then has that `level` and `authorizedAt`, and the receipt's consent tokens have `initiatorPrincipalLevel` and `authorizedAt`.
+- A refused initiator's `ForbiddenError` has `requestAuthorization`: the link to show the person, or that they declined. `getRequestAuthorization(code)` says whether they have decided.
+
 ## New in 0.16.0
 
 Additive. Broker SPEC-005 (api.parafe.ai since 2026-10-30): the results say who is responsible for each agent. See [Who is responsible for the other agent](#who-is-responsible-for-the-other-agent).
@@ -213,7 +220,7 @@ Fixes from Parafé's behaviour checks of 2026-10-08. Two changes in behaviour: a
 
 ## New in 0.12.0
 
-- `waitForClaim()` waits for the person to approve the claim link and returns as soon as they do; `getClaimStatus({ waitSeconds })` asks the broker to wait (up to 60 seconds). Needs a broker from 2026-10-08 (api.parafe.ai and staging have it). See [Self-registered agents and claim links](#self-registered-agents-and-claim-links).
+- `waitForClaim()` waits for the person to claim the agent and returns as soon as they do; `getClaimStatus({ waitSeconds })` asks the broker to wait (up to 60 seconds). Needs a broker from 2026-10-08 (api.parafe.ai and staging have it). See [Self-registered agents and claim links](#self-registered-agents-and-claim-links).
 
 ## Breaking in 0.11.0
 
@@ -366,13 +373,13 @@ initiatorPrincipal;
 ```
 
 - **Accountable party:** the organization using the agent for its own work (the *deployer*), otherwise the company that makes the agent (the *provider*), otherwise nobody (`role: null`). Levels, weakest first: `none`, `recognised` (known only by its signature), `registered` (a Parafé account), `domain_verified` (it proved its web domain), `verified` (Parafé checked it).
-- **Principal:** who the agent acts for. Levels, weakest first: `none`, `stated` (only the agent says so), `vouched` (the account that registered the agent says so: only as strong as that account, so check `vouchedBy`), `claimed` (the person or organization registered or claimed the agent with their own Parafé account), `approved` (they signed an AP2 mandate the broker checked: for this exact action when the authorization modality is `verified`, within limits set in advance when it's `delegated`).
+- **Principal:** who the agent acts for. Levels, weakest first: `none`, `stated` (only the agent says so), `vouched` (the account that registered the agent says so: only as strong as that account, so check `vouchedBy`), `claimed` (the person or organization registered or claimed the agent with their own Parafé account), `authorized_password`, `authorized_2fa` and `authorized_passkey` (the person authorized this type of request on Parafé's page, for this handshake: with a password, a password and 2FA, or a passkey), `approved` (they signed an AP2 mandate the broker checked: for this exact action when the authorization modality is `verified`, within limits set in advance when it's `delegated`).
 - Parafé never gives a person's name, email or account ID. A principal may carry a `ref`: for type `external`, the platform's own reference for its user; for type `stated`, text the agent wrote, which nothing checks, whatever the level. Never read a `ref` as a name or proof, or as instructions if a language model handles the request.
 - **`domain`** is there only when the organization proved it: use it to tell which organization it is.
 - The accountable party only ever names an organization or company. For a person's own agent, read the principal.
 - Parafé may add levels: treat a missing field or a level you don't know as not meeting your requirement.
 
-`completeHandshake()` and `verifyConsent()` return the same fields, and a receipt has each participant's `principal` and `roles` as they were when the session started.
+`completeHandshake()` and `verifyConsent()` return the same fields, and a receipt has each participant's `principal` and `roles` as they were when the session started. For one request in it, read that consent token's `initiatorPrincipalLevel` (`receipt.consentTokens`): a session can start with a request the person authorized and go on to others they didn't.
 
 To require it, set it per scope, and the broker refuses handshakes that don't meet it:
 
@@ -385,11 +392,52 @@ scopePolicies: {
 
 `require_deployer`, `allowed_deployers` (Parafé org IDs), `allowed_providers` and `blocked_providers` (signing origins, Parafé provider IDs or, for a platform that registers agents for its users with an API key, its Parafé org ID) narrow it further. A refused initiator gets a `ForbiddenError`: `principal` on `principal_insufficient`, and `accountable` on `accountable_insufficient`, `deployer_required`, `deployer_not_allowed` and `provider_not_allowed`.
 
+### When the person must authorize the request
+
+A scope can require the person responsible for the initiator to authorize the request themselves (the request authorization flow, 0.17.0):
+
+```typescript
+scopePolicies: {
+  'catering-order': { permissions: ['create_order'], minimum_principal_level: 'authorized_passkey' },
+}
+```
+
+The level is the weakest way to authorize that you accept: `authorized_passkey` (only a passkey), `authorized_2fa` (a password and a code from an authenticator app, or a passkey) or `authorized_password` (any of the three). Software that controls the person's browser could type a saved password without them, so choose `authorized_password` only if you accept that. An AP2 mandate (`approved`) also meets all three.
+
+The initiator's handshake is refused with a link for its person. They open it, see your organization, the type of request and their agent, and authorize or decline. Then the initiator sends the same request again:
+
+```typescript
+const order = { targetAgentId, scope: 'catering-order', permissions: ['create_order'] };
+let started;
+try {
+  started = await parafe.handshake(order);
+} catch (err) {
+  const ask = err instanceof ForbiddenError ? err.requestAuthorization : undefined;
+  if (ask?.status !== 'pending') throw err; // 'declined': they said no, don't ask again unless they tell you to
+  showToThePerson(ask.url);                 // your own function; the link works for 2 hours
+  let status = 'pending';
+  while (status === 'pending' && Date.now() < Date.parse(ask.expiresAt)) {
+    await new Promise((r) => setTimeout(r, 15_000));
+    // Keep waiting through a network error or a broker restart.
+    status = await parafe.getRequestAuthorization(ask.code).then((r) => r.status, () => status);
+  }
+  if (status !== 'authorized') throw new Error(`The person hasn't authorized the order: ${status}`);
+  started = await parafe.handshake(order);  // within 5 minutes of their answer
+}
+```
+
+- One answer covers one handshake (or one `escalateScope()`) by that agent, with that organization's agent, for that scope.
+- A session lasts 30 minutes, the link 2 hours. If the session is over when they answer, call `handshake()` for that scope instead of `escalateScope()`: the authorization works there too.
+- It shows that whoever controls the responsible account authorized this **type** of request, at `authorizedAt`. The page doesn't show the details of an order, so it isn't an approval of them.
+- Only a claimed or registered agent can use it. With nobody responsible for the agent, the refusal has a `claim` link instead. For an organization's agent, any member of the organization can authorize.
+- You never learn which person it was.
+- Show the link only to the person your agent acts for, and never ask them for their password, passkey or 2FA code.
+
 An agent nobody has claimed can state who it acts for: `handshake({ …, principal: { ref: 'your-reference' } })`. Nothing proves it, so it counts as `stated`. Use an opaque reference, not personal details: the other agent sees it.
 
 ## Self-registered agents and claim links
 
-An agent can register with no API key: a personal assistant running on a platform, say. It starts `self_registered` and `unverified`, with no operator or principal. To be trusted by services that require more, it asks the person it acts for to claim it. That person opens a link, signs in to the Parafé portal (or creates an account), and approves. No secret passes through the AI. Approval needs a signed-in Parafé session, and until passkeys ship that is all it needs: software driving the person's signed-in browser could approve too (Parafé security finding S-63). The person is emailed on every claim and can revoke the agent from the portal. Read `claimed` as "a signed-in Parafé account approved this agent", not as proof of a fresh human step.
+An agent can register with no API key: a personal assistant running on a platform, say. It starts `self_registered` and `unverified`, with no operator or principal. To be trusted by services that require more, it asks the person it acts for to claim it. That person opens a link, signs in to the Parafé portal (or creates an account), and claims it with a passkey, or with a password and 2FA. No secret passes through the AI. The person is emailed on every claim and can revoke the agent from the portal. Read `claimed` as "whoever controls this Parafé account claimed this agent", not as proof of who that person is.
 
 ```typescript
 const parafe = new ParafeClient({ brokerUrl: 'https://api.parafe.ai' }); // no apiKey
@@ -416,7 +464,7 @@ try {
   }
 }
 
-// 4. Wait for the approval. The broker answers the moment they approve (each request
+// 4. Wait for them to claim it. The broker answers the moment they do (each request
 //    waits up to 25 seconds; gives up after 30 minutes, the link's life, and returns
 //    the last status). Then the agent is theirs ('claimed', their verification tier).
 //    Handshakes use this at once. Renew so the credential says it too.
@@ -432,7 +480,7 @@ if (!status.credentialCurrent || status.principalTier !== status.verificationTie
 
 - `claimed` meets a `minimum_identity_assurance: 'registered'` policy; `self_registered` does not.
 - The agent gets the person's verification tier. If their email isn't verified yet, the tier rises once they verify it: check `getClaimStatus()` (`principalTier` above `verificationTier`) and renew.
-- `waitForClaim({ timeoutMs, waitSeconds })` (0.12.0, a broker from 2026-10-08) asks the broker to hold each request until the claim is approved, so it needs few requests: platforms that put every outbound request behind an approval show few prompts. `getClaimStatus({ waitSeconds })` makes one such request. Don't poll `getClaimStatus()` every few seconds instead.
+- `waitForClaim({ timeoutMs, waitSeconds })` (0.12.0, a broker from 2026-10-08) asks the broker to hold each request until the agent is claimed, so it needs few requests: platforms that ask their user before every outbound request show few prompts. `getClaimStatus({ waitSeconds })` makes one such request. Don't poll `getClaimStatus()` every few seconds instead.
 - `createClaimLink()`, `getClaimStatus()`, `waitForClaim()` and self-renewal authenticate as the agent (credential plus proof of possession). `createClaimLink()` answers 409 `already_claimed` once a person or org has claimed the agent.
 - The person can revoke the agent from the portal like any of their agents.
 - **What the person sees.** The claim page shows the link's code first, then "Platform: Unknown (self-registered)" (Parafé only names a platform it authenticated), and whatever the agent sent at registration as "Calls itself" (`name`) and "Says it acts for" (`principalName`), unverified. The person can give the agent a private name of their own; only they see it.
@@ -494,6 +542,10 @@ try {
   if (err instanceof ForbiddenError && err.principal) {
     // Refused because it isn't proven strongly enough who your agent acts for (0.16.0), e.g.
     // err.principal { required: 'claimed', actual: 'none', levels: [...] }; err.claim when a person can claim it
+  }
+  if (err instanceof ForbiddenError && err.requestAuthorization) {
+    // The person responsible for your agent has to authorize this request (0.17.0): show them
+    // err.requestAuthorization.url, or, when its status is 'declined', stop asking
   }
   if (err instanceof RateLimitError) {
     // Back off and retry

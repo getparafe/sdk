@@ -32,6 +32,8 @@ const BROKER_URL =
 const SIGNUP_CODE = process.env.PARAFE_TEST_SIGNUP_CODE ?? '000000';
 
 const RUN_ID = Date.now().toString(36);
+const TEST_EMAIL = `sdk-test-${RUN_ID}@example.com`;
+const TEST_PASSWORD = `sdk-test-password-${RUN_ID}`;
 let API_KEY = '';
 
 // ─── Bootstrap ───────────────────────────────────────────────────────────────
@@ -49,12 +51,12 @@ async function bootstrapTestApiKey(brokerUrl: string): Promise<string> {
     }
     return answer as T;
   };
-  const { challenge_id } = await step<{ challenge_id: string }>('email-code', { email: `sdk-test-${RUN_ID}@example.com` });
+  const { challenge_id } = await step<{ challenge_id: string }>('email-code', { email: TEST_EMAIL });
   const { signup_id } = await step<{ signup_id: string }>('verify-email', { challenge_id, code: SIGNUP_CODE });
   const { api_key } = await step<{ api_key: { key: string } }>('password', {
     signup_id,
     name: 'SDK Test Developer',
-    password: `sdk-test-password-${RUN_ID}`,
+    password: TEST_PASSWORD,
   });
   return api_key.key;
 }
@@ -610,6 +612,46 @@ describe('who is responsible for the other agent (broker SPEC-005)', () => {
     const receipt = await shop.closeSession(sessionId);
     expect(receipt.participants.initiator).toMatchObject({ principal: claimed, roles: { accountableParty: { level: 'none' } } });
     await expect(complete(mine, { ref: 'someone-else' })).rejects.toMatchObject({ code: 'principal_mismatch' });
+  });
+
+  test('the request authorization flow: the person authorizes the request, then it goes ahead once', async () => {
+    const shop = makeClient();
+    const { agentId } = await shop.register({
+      name: uniqueName('sdk-shop'), type: 'enterprise', principalName: 'SDK Test Suite',
+      scopePolicies: { order: { permissions: ['buy'], minimum_principal_level: 'authorized_password' } },
+    });
+    const mine = makeClient();
+    await mine.register({ name: uniqueName('sdk-mine'), type: 'personal', principalName: 'SDK Test Suite' });
+    const order = { targetAgentId: agentId, scope: 'order', permissions: ['buy'] };
+    const ask = async () => ((await mine.handshake(order).catch((e) => e)) as ForbiddenError).requestAuthorization;
+
+    const link = await ask();
+    if (link?.status !== 'pending') throw new Error(`expected a link, got ${JSON.stringify(link)}`);
+    expect(link.url).toContain(`/authorize?code=${link.code}`);
+    expect(await mine.getRequestAuthorization(link.code)).toMatchObject({
+      code: link.code, status: 'pending', expiresAt: link.expiresAt, organization: { verified: false }, request: { scope: 'order', name: 'Order' },
+      agent: { agentId: mine.credentialStatus().agentId }, accepts: ['passkey', 'password_2fa', 'password'],
+    });
+
+    // The person, on Parafé's page.
+    const page = async (path: string, body: object) => (await fetch(`${BROKER_URL}/request-authorization/${link.code}/${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })).json() as Promise<Record<string, unknown>>;
+    const { challenge_id } = await page('password', { email: TEST_EMAIL, password: TEST_PASSWORD });
+    expect(await page('authorize', { challenge_id })).toMatchObject({ method: 'password' });
+
+    const authorized = await mine.getRequestAuthorization(link.code);
+    expect(authorized.status).toBe('authorized');
+    expect(Date.parse(authorized.useBefore!)).toBeGreaterThan(Date.now());
+    const hs = await mine.handshake(order);
+    const { consentToken, sessionId, initiatorPrincipal } = await shop.completeHandshake({ handshakeId: hs.handshakeId, challengeNonce: hs.challengeForTarget });
+    expect(initiatorPrincipal).toEqual({ type: 'personal', level: 'authorized_password', method: 'registered', authorizedAt: expect.any(String) });
+    expect((await shop.verifyConsentLocally(consentToken.token)).initiatorPrincipal).toEqual(initiatorPrincipal);
+    const receipt = await shop.closeSession(sessionId);
+    expect(receipt.consentTokens[0]).toMatchObject({ initiatorPrincipalLevel: 'authorized_password', authorizedAt: initiatorPrincipal!.authorizedAt });
+
+    expect((await mine.getRequestAuthorization(link.code)).status).toBe('used');
+    expect(await ask()).toMatchObject({ status: 'pending' }); // a new request, a new link
   });
 });
 

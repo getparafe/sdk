@@ -4,7 +4,7 @@
  */
 
 import { agentRoles } from './roles.js';
-import type { AccountableLevel, AgentRoles, PrincipalLevel } from './types.js';
+import type { AccountableLevel, AgentRoles, PrincipalLevel, RequestAuthorization } from './types.js';
 
 export class ParafeError extends Error {
   public readonly code: string;
@@ -62,6 +62,12 @@ export class ForbiddenError extends ParafeError {
    */
   public readonly principal?: { required: PrincipalLevel; actual: PrincipalLevel; levels: string[] };
   /**
+   * On `principal_insufficient`, when the person responsible for your agent has to authorize
+   * this request on Parafé's page (the request authorization flow): the link to show them,
+   * or that they declined.
+   */
+  public readonly requestAuthorization?: RequestAuthorization;
+  /**
    * Broker SPEC-005: on a refusal about who is responsible for your agent
    * (`accountable_insufficient`, `deployer_required`, `deployer_not_allowed`,
    * `provider_not_allowed`): who the broker knows to be, and what the scope requires.
@@ -76,6 +82,7 @@ export class ForbiddenError extends ParafeError {
       hint?: string;
       reputation?: { signal: string; required: number; actual: number };
       principal?: { required: PrincipalLevel; actual: PrincipalLevel; levels: string[] };
+      requestAuthorization?: RequestAuthorization;
       accountable?: AccountableRefusal;
     } = {}
   ) {
@@ -85,6 +92,7 @@ export class ForbiddenError extends ParafeError {
     if (extra.hint) this.hint = extra.hint;
     if (extra.reputation) this.reputation = extra.reputation;
     if (extra.principal) this.principal = extra.principal;
+    if (extra.requestAuthorization) this.requestAuthorization = extra.requestAuthorization;
     if (extra.accountable) this.accountable = extra.accountable;
   }
 }
@@ -145,6 +153,15 @@ export class NetworkError extends ParafeError {
   }
 }
 
+/** A refusal's `request_authorization`; undefined when there is none, or none this version can read. */
+function requestAuthorization(raw: unknown): RequestAuthorization | undefined {
+  const r = (raw ?? {}) as { status?: unknown; url?: unknown; code?: unknown; expires_at?: unknown };
+  if (r.status === 'declined') return { status: 'declined' };
+  return r.status === 'pending' && typeof r.url === 'string' && typeof r.code === 'string'
+    ? { status: 'pending', url: r.url, code: r.code, expiresAt: String(r.expires_at) }
+    : undefined;
+}
+
 /**
  * Map a broker HTTP response to the appropriate typed error.
  */
@@ -175,6 +192,7 @@ export function mapBrokerError(statusCode: number, body: Record<string, unknown>
         principal: typeof body.required_principal_level === 'string' && typeof body.principal_level === 'string'
           ? { required: body.required_principal_level, actual: body.principal_level, levels: strings(body.principal_levels) ?? [] }
           : undefined,
+        requestAuthorization: requestAuthorization(body.request_authorization),
         accountable: roles && {
           ...roles,
           ...(required && { required }),

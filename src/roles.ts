@@ -12,7 +12,7 @@ const isObject = (v: unknown): v is Raw => typeof v === 'object' && v !== null &
 const camel = (o: Raw): Raw =>
   Object.fromEntries(Object.entries(o).map(([k, v]) => [k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()), v]));
 
-const TEXT = ['id', 'domain', 'ref', 'name', 'origin', 'org_id', 'tier', 'level', 'status', 'source'];
+const TEXT = ['id', 'domain', 'ref', 'name', 'origin', 'org_id', 'tier', 'level', 'status', 'source', 'authorized_at'];
 
 /** A party with the string fields a caller relies on; undefined when it isn't one. */
 function party<T>(raw: unknown, required: string[]): T | undefined {

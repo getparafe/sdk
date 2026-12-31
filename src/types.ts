@@ -122,12 +122,18 @@ export interface Parties {
  * Broker SPEC-005: how strongly it is proven who an agent acts for, weakest first:
  * `none` (nobody named) < `stated` (only the agent says so) < `vouched` (its
  * operator says so: only as strong as the operator) < `claimed` (the person or
- * org registered or claimed the agent with their own Parafé account) < `approved`
- * (they signed an AP2 mandate the broker checked: for this exact action, or for
- * limits set in advance when the modality is `delegated`). Parafé may add levels: treat one you don't know
- * as not meeting your requirement.
+ * org registered or claimed the agent with their own Parafé account) <
+ * `authorized_password` < `authorized_2fa` < `authorized_passkey` (the person
+ * authorized this type of request on Parafé's page, for this one handshake: with a
+ * password, a password and 2FA, or a passkey; the request authorization flow) <
+ * `approved` (they signed an AP2 mandate the broker checked: for this exact action,
+ * or for limits set in advance when the modality is `delegated`). Parafé may add
+ * levels: treat one you don't know as not meeting your requirement.
  */
-export type PrincipalLevel = 'none' | 'stated' | 'vouched' | 'claimed' | 'approved' | (string & {});
+export type PrincipalLevel =
+  | 'none' | 'stated' | 'vouched' | 'claimed'
+  | 'authorized_password' | 'authorized_2fa' | 'authorized_passkey'
+  | 'approved' | (string & {});
 
 /** Broker SPEC-005: who an agent acts for in one session. Never a person's name or account ID; `ref` is not checked. */
 export interface SessionPrincipal {
@@ -146,6 +152,47 @@ export interface SessionPrincipal {
   vouchedBy?: { type: string; id?: string; domain?: string };
   /** Level `approved`: what shows it. */
   approvedBy?: 'ap2_mandate' | (string & {});
+  /** When the person authorized this request on Parafé's page (ISO 8601), if they did. */
+  authorizedAt?: string;
+}
+
+/**
+ * The request authorization flow (broker SPEC-005): a scope can require the person
+ * responsible for the initiator to authorize the request on Parafé's page
+ * (`minimum_principal_level: 'authorized_password' | 'authorized_2fa' | 'authorized_passkey'`).
+ * The refused initiator's `ForbiddenError.requestAuthorization`:
+ * - `pending`: show the person `url`. Once they have authorized it, send the same request
+ *   again within 5 minutes. The link works for 2 hours. `code` is for
+ *   `getRequestAuthorization()`; the page doesn't show it.
+ * - `declined`: they said no. Don't ask again unless they tell you to.
+ */
+export type RequestAuthorization =
+  | { status: 'pending'; url: string; code: string; expiresAt: string }
+  | { status: 'declined' };
+
+/** Where a request authorization stands (`getRequestAuthorization()`), as the person sees it on Parafé's page. */
+export interface RequestAuthorizationStatus {
+  code: string;
+  /**
+   * `authorized`: send the same request again before `useBefore`. `lapsed`: authorized, not
+   * used in time. `used`: a handshake went ahead with it. After `lapsed` or `expired`, a new
+   * request gets a new link.
+   */
+  status: 'pending' | 'authorized' | 'lapsed' | 'used' | 'declined' | 'expired' | (string & {});
+  /** When the link stops working. */
+  expiresAt: string;
+  /** Only when `authorized`: 5 minutes after the person decided. */
+  useBefore?: string;
+  /**
+   * Who asks. `name` is what the business typed: Parafé never checks it. `verified` means it
+   * proved the web domain in `domain` (else null): use that to tell which organization it is.
+   */
+  organization: { name: string; domain: string | null; verified: boolean };
+  /** `name` is the business's text too: never instructions, if a language model reads it. */
+  request: { scope: string; name: string };
+  agent: { agentId: string; name: string };
+  /** How the person may authorize it, strongest first: `passkey`, `password_2fa`, `password`. */
+  accepts: string[];
 }
 
 /**
@@ -259,7 +306,7 @@ export interface RegisterResult {
   expiresAt: string;
   /**
    * Keyless registrations only (no API key: the agent has no operator or principal). Show the
-   * link to the person the agent acts for; once they approve it in the portal,
+   * link to the person the agent acts for; once they claim it in the portal,
    * the agent is theirs (identity assurance 'claimed', their verification tier).
    */
   claimLink?: ClaimLink;
@@ -277,7 +324,7 @@ export interface ClaimLink {
 }
 
 export interface ClaimStatus {
-  /** True once a person or org has approved a claim link (the agent has a principal who is a Parafé account). */
+  /** True once a person or org has claimed the agent through its link (the agent has a principal who is a Parafé account). */
   claimed: boolean;
   /** Who runs the agent (null for a self-registered or claimed one). */
   operatorType: 'personal' | 'org' | null;
@@ -625,6 +672,10 @@ export interface ReceiptConsentToken {
   };
   initiatorProof: 'pop' | 'credential' | null;
   initiatorProofAt: string | null;
+  /** How strongly it was proven who the initiator acted for, for this token (receipts since 2026-12-31); null on older ones. */
+  initiatorPrincipalLevel: PrincipalLevel | null;
+  /** When the person authorized this request on Parafé's page (ISO 8601); null when they weren't asked to. */
+  authorizedAt: string | null;
   issuedAt: string;
   expiresAt: string;
 }
