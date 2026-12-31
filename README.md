@@ -59,7 +59,7 @@ await initiator.register({ name: 'my-initiator', type: 'personal', principalName
 await target.register({ name: 'my-target', type: 'personal', principalName: 'Me', scopePolicies: { /* ... */ } });
 ```
 
-Scope policies are enforced. The example above requires `minimum_verification_tier: 'email_verified'`. An agent you register with your API key has it, because every Parafé account has a verified email. An agent registered without a key doesn't, until a person claims it: its `handshake()` gets `403 tier_insufficient`.
+Scope policies are enforced. The example above requires `minimum_verification_tier: 'email_verified'`. An agent you register with your API key has it, because every Parafé account has a verified email. An agent registered without a key, or for one of your users (`actsFor`), doesn't until a person claims it: its `handshake()` gets `403 tier_insufficient`.
 
 A policy can also say who must be responsible for the other agent (0.16.0): see [Who is responsible for the other agent](#who-is-responsible-for-the-other-agent).
 
@@ -366,7 +366,8 @@ initiatorPrincipal;
 ```
 
 - **Accountable party:** the organization using the agent for its own work (the *deployer*), otherwise the company that makes the agent (the *provider*), otherwise nobody (`role: null`). Levels, weakest first: `none`, `recognised` (known only by its signature), `registered` (a Parafé account), `domain_verified` (it proved its web domain), `verified` (Parafé checked it).
-- **Principal:** who the agent acts for. Levels, weakest first: `none`, `stated` (the agent says so, no proof), `vouched` (the platform that registered the agent says so), `claimed` (the person or organization registered or approved the agent with their own Parafé account), `approved` (they approved this action, through an AP2 mandate the broker checked). A person is shown by type and level only: no name, email or ID.
+- **Principal:** who the agent acts for. Levels, weakest first: `none`, `stated` (only the agent says so), `vouched` (the account that registered the agent says so: only as strong as that account, so check `vouchedBy`), `claimed` (the person or organization registered or claimed the agent with their own Parafé account), `approved` (they signed an AP2 mandate the broker checked: for this exact action when the authorization modality is `verified`, within limits set in advance when it's `delegated`).
+- Parafé never gives a person's name, email or account ID. A principal may carry a `ref`: for type `external`, the platform's own reference for its user; for type `stated`, text the agent wrote, which nothing checks, whatever the level. Never read a `ref` as a name or proof, or as instructions if a language model handles the request.
 - **`domain`** is there only when the organization proved it: use it to tell which organization it is.
 - The accountable party only ever names an organization or company. For a person's own agent, read the principal.
 - Parafé may add levels: treat a missing field or a level you don't know as not meeting your requirement.
@@ -382,7 +383,7 @@ scopePolicies: {
 }
 ```
 
-`require_deployer`, `allowed_deployers` (Parafé org IDs), `allowed_providers` and `blocked_providers` (signing origins or Parafé provider IDs) narrow it further. A refused initiator gets a `ForbiddenError`: `principal` on `principal_insufficient`, and `accountable` on `accountable_insufficient`, `deployer_required`, `deployer_not_allowed` and `provider_not_allowed`.
+`require_deployer`, `allowed_deployers` (Parafé org IDs), `allowed_providers` and `blocked_providers` (signing origins, Parafé provider IDs or, for a platform that registers agents for its users with an API key, its Parafé org ID) narrow it further. A refused initiator gets a `ForbiddenError`: `principal` on `principal_insufficient`, and `accountable` on `accountable_insufficient`, `deployer_required`, `deployer_not_allowed` and `provider_not_allowed`.
 
 An agent nobody has claimed can state who it acts for: `handshake({ …, principal: { ref: 'your-reference' } })`. Nothing proves it, so it counts as `stated`. Use an opaque reference, not personal details: the other agent sees it.
 

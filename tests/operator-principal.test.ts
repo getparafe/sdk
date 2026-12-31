@@ -150,12 +150,26 @@ describe('who is responsible for the other agent (SPEC-005)', () => {
 
   it('a claim that is missing or malformed reads as absent', async () => {
     const client = await clientWithCredentials();
-    for (const c of [{}, { initiator_principal: 'claimed', initiator_roles: { provider: null, deployer: null, accountable_party: {} } }]) {
+    const none = { role: null, level: 'none' };
+    for (const c of [
+      {},
+      { initiator_principal: 'claimed', initiator_roles: { provider: null, deployer: null, accountable_party: {} } },
+      // A malformed provider must not read as "no provider".
+      { initiator_principal: { level: 'claimed', domain: ['clinic.example'] }, initiator_roles: { provider: { origin: 'https://blocked.example' }, deployer: null, accountable_party: none } },
+      { initiator_roles: { provider: null, deployer: { type: 'org', id: 'prf_org_1', domain: ['clinic.example'] }, accountable_party: none } },
+    ]) {
       const r = await client.verifyConsentLocally(await token(c), jwks);
       expect(r.valid).toBe(true);
       expect(r).not.toHaveProperty('initiatorPrincipal');
       expect(r).not.toHaveProperty('initiatorRoles');
     }
+  });
+
+  it("an approved mandate doesn't turn a stated ref into a proven one: type stays 'stated'", async () => {
+    const client = await clientWithCredentials();
+    const principal = { type: 'stated', ref: 'clinic.example', level: 'approved', method: 'stated', approved_by: 'ap2_mandate' };
+    expect((await client.verifyConsentLocally(await token({ initiator_principal: principal }), jwks)).initiatorPrincipal)
+      .toEqual({ type: 'stated', ref: 'clinic.example', level: 'approved', method: 'stated', approvedBy: 'ap2_mandate' });
   });
 
   it('verifyConsent() returns them only when the broker says the token is valid', async () => {

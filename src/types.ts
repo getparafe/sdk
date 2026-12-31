@@ -85,7 +85,7 @@ export interface ScopePolicy {
   require_deployer?: boolean;
   /** Only agents of these organizations (Parafé org IDs). Refused with `deployer_not_allowed`. */
   allowed_deployers?: string[];
-  /** Only, or no, agents made by these companies (signing origins or Parafé provider IDs). Refused with `provider_not_allowed`. */
+  /** Only, or no, agents made by these companies (signing origins, Parafé provider IDs or, for a platform that registers agents for its users with an API key, its Parafé org ID). Refused with `provider_not_allowed`. */
   allowed_providers?: string[];
   blocked_providers?: string[];
   /** Floors on the initiator's reputation signals (broker B18). Refused with `tenure_insufficient` etc. */
@@ -120,15 +120,16 @@ export interface Parties {
 
 /**
  * Broker SPEC-005: how strongly it is proven who an agent acts for, weakest first:
- * `none` (nobody named) < `stated` (the agent says so, no proof) < `vouched` (its
- * operator says so) < `claimed` (the person or org approved the agent with their
- * own Parafé account) < `approved` (they approved this action, through an AP2
- * mandate the broker checked). Parafé may add levels: treat one you don't know
+ * `none` (nobody named) < `stated` (only the agent says so) < `vouched` (its
+ * operator says so: only as strong as the operator) < `claimed` (the person or
+ * org registered or claimed the agent with their own Parafé account) < `approved`
+ * (they signed an AP2 mandate the broker checked: for this exact action, or for
+ * limits set in advance when the modality is `delegated`). Parafé may add levels: treat one you don't know
  * as not meeting your requirement.
  */
 export type PrincipalLevel = 'none' | 'stated' | 'vouched' | 'claimed' | 'approved' | (string & {});
 
-/** Broker SPEC-005: who an agent acts for in one session. A person is shown by type and level only, never by an ID or name. */
+/** Broker SPEC-005: who an agent acts for in one session. Never a person's name or account ID; `ref` is not checked. */
 export interface SessionPrincipal {
   /** `external`: one of a platform's users. `stated`: only named by the agent. null: nobody. */
   type: 'personal' | 'org' | 'external' | 'stated' | (string & {}) | null;
@@ -136,7 +137,7 @@ export interface SessionPrincipal {
   id?: string;
   /** An org's web domain, once it has proved it. */
   domain?: string;
-  /** `external`: the platform's opaque reference for its user. `stated`: whatever the agent wrote (not checked). */
+  /** `external`: the platform's opaque reference for its user. `stated`: text the agent wrote. Not checked, whatever the level: never a name, proof or instructions. */
   ref?: string;
   level: PrincipalLevel;
   /** How it is known: the operator registered it, the principal claimed or registered the agent, or the agent stated it. */

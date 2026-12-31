@@ -1,8 +1,9 @@
 /**
  * Broker SPEC-005: the principal of a session and an agent's provider, deployer
  * and accountable party, as the broker sends them (snake_case), in this SDK's
- * camelCase. Fields this version doesn't know pass through. Something that isn't
- * the expected shape reads as absent, so a check on it fails.
+ * camelCase. Fields this version doesn't know pass through. A malformed value
+ * reads as absent, and one malformed role makes the whole roles object absent:
+ * a bad provider must not look like "no provider".
  */
 import type { AccountableParty, AgentDeployer, AgentProvider, AgentRoles, SessionPrincipal } from './types.js';
 
@@ -11,24 +12,26 @@ const isObject = (v: unknown): v is Raw => typeof v === 'object' && v !== null &
 const camel = (o: Raw): Raw =>
   Object.fromEntries(Object.entries(o).map(([k, v]) => [k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()), v]));
 
-/** A party with the string fields a caller relies on; null when it isn't one. */
-function party<T>(raw: unknown, required: string[]): T | null {
-  return isObject(raw) && required.every((k) => typeof raw[k] === 'string') ? (camel(raw) as T) : null;
+const TEXT = ['id', 'domain', 'ref', 'name', 'origin', 'org_id', 'tier', 'level', 'status', 'source'];
+
+/** A party with the string fields a caller relies on; undefined when it isn't one. */
+function party<T>(raw: unknown, required: string[]): T | undefined {
+  if (!isObject(raw) || !required.every((k) => typeof raw[k] === 'string')) return undefined;
+  if (TEXT.some((k) => raw[k] !== undefined && raw[k] !== null && typeof raw[k] !== 'string')) return undefined;
+  return camel(raw) as T;
 }
 
 export function sessionPrincipal(raw: unknown): SessionPrincipal | undefined {
-  return party<SessionPrincipal>(raw, ['level']) ?? undefined;
+  return party<SessionPrincipal>(raw, ['level']);
 }
 
 export function agentRoles(raw: unknown): AgentRoles | undefined {
   if (!isObject(raw)) return undefined;
   const accountableParty = party<AccountableParty>(raw.accountable_party, ['level']);
-  if (!accountableParty) return undefined;
-  return {
-    provider: party<AgentProvider>(raw.provider, ['level', 'status']),
-    deployer: party<AgentDeployer>(raw.deployer, ['id']),
-    accountableParty,
-  };
+  const provider = raw.provider == null ? null : party<AgentProvider>(raw.provider, ['level', 'status']);
+  const deployer = raw.deployer == null ? null : party<AgentDeployer>(raw.deployer, ['id']);
+  if (!accountableParty || provider === undefined || deployer === undefined) return undefined;
+  return { provider, deployer, accountableParty };
 }
 
 /** Both sides' principal and roles from a consent token's claims, leaving out what isn't there. */
