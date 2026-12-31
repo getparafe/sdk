@@ -51,6 +51,7 @@ import type {
   BrokerJwks,
   ClaimLink,
   ClaimStatus,
+  RequestAuthorizationStatus,
   SignActionReceiptOptions,
   ActionReceiptAck,
   RecordActionReceiptResult,
@@ -215,6 +216,8 @@ export function decodeReceipt(jws: string): SessionReceipt {
         },
         initiatorProof: (ct.initiator_proof as 'pop' | 'credential') ?? null,
         initiatorProofAt: (ct.initiator_proof_at as string) ?? null,
+        initiatorPrincipalLevel: (ct.initiator_principal_level as string) ?? null,
+        authorizedAt: (ct.authorized_at as string) ?? null,
         issuedAt: ct.issued_at as string,
         expiresAt: ct.expires_at as string,
       };
@@ -546,7 +549,7 @@ export class ParafeClient {
   /**
    * A new claim link for the loaded agent, which no person or org has claimed yet (it
    * registered without an API key). Show it to the person the agent acts for:
-   * signed in to the Parafé portal, they approve it and the agent becomes theirs.
+   * signed in to the Parafé portal, they claim the agent and it becomes theirs.
    * Single use, 30 minutes; replaces the previous link. Authenticates as the
    * agent (credential + proof of possession). 409 `already_claimed` once it has been claimed.
    */
@@ -567,7 +570,7 @@ export class ParafeClient {
    * Whether the loaded agent has been claimed, and whether its credential shows
    * it yet. When `credentialCurrent` is false, call `renewCredential(agentId)`
    * (reason `identity_changed`, or `tier_changed` after the principal verifies their
-   * email). Handshakes use a claim as soon as it is approved.
+   * email). Handshakes use a claim at once.
    */
   async getClaimStatus(opts: { waitSeconds?: number } = {}): Promise<ClaimStatus> {
     const creds = this.requireCredentials();
@@ -607,10 +610,10 @@ export class ParafeClient {
   }
 
   /**
-   * Waits until the person the agent acts for approves its claim link, or
+   * Waits until the person the agent acts for claims it through its link, or
    * `timeoutMs` passes (default 30 minutes, a claim link's life). Each request
    * asks the broker to hold it up to `waitSeconds` (default 25, at most 60) and
-   * answer the moment the claim is approved, so this needs few requests and
+   * answer the moment the agent is claimed, so this needs few requests and
    * returns at once. Returns the last status: check `claimed`, then call
    * `renewCredential()` (`credentialCurrent` is false after a claim). If it
    * times out unclaimed, make a new link with `createClaimLink()`.
@@ -695,6 +698,11 @@ export class ParafeClient {
   /**
    * Initiate a new handshake with a target agent.
    * The broker returns a challenge nonce that the target must sign.
+   *
+   * A scope can require the person responsible for your agent to authorize the request on
+   * Parafé's page first. Then this throws a `ForbiddenError` whose `requestAuthorization` has
+   * the link to show them: once they have authorized it, call this again with the same options
+   * within 5 minutes.
    */
   async handshake(opts: HandshakeOptions): Promise<HandshakeResult> {
     const creds = this.requireCredentials();
@@ -735,6 +743,34 @@ export class ParafeClient {
       challengeForTarget: raw.challenge_for_target,
       expiresAt: raw.expires_at,
       evidenceSalt: raw.evidence_salt ?? null,
+    };
+  }
+
+  /**
+   * Where a request authorization stands: whether the person has authorized the request a
+   * handshake was refused for (`ForbiddenError.requestAuthorization`), so your agent knows when
+   * to send the same request again. A few times a minute is enough. `code` is the refusal's.
+   */
+  async getRequestAuthorization(code: string): Promise<RequestAuthorizationStatus> {
+    const raw = await request<{
+      code: string;
+      status: string;
+      expires_at: string;
+      use_before?: string;
+      organization: RequestAuthorizationStatus['organization'];
+      request: RequestAuthorizationStatus['request'];
+      agent: { agent_id: string; name: string };
+      accepts: string[];
+    }>(`${this.brokerUrl}/request-authorization/${encodeURIComponent(code)}`, { timeout: this.timeout, retries: this.retries, method: 'GET' });
+    return {
+      code: raw.code,
+      status: raw.status,
+      expiresAt: raw.expires_at,
+      ...(raw.use_before ? { useBefore: raw.use_before } : {}),
+      organization: raw.organization,
+      request: raw.request,
+      agent: { agentId: raw.agent.agent_id, name: raw.agent.name },
+      accepts: raw.accepts,
     };
   }
 

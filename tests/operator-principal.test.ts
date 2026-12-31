@@ -221,4 +221,54 @@ describe('who is responsible for the other agent (SPEC-005)', () => {
     expect(d.accountable).toEqual({ ...expected.targetRoles, allowedDeployers: ['prf_org_other'] });
     expect((mapBrokerError(403, { error: 'forbidden', message: 'm' }) as ForbiddenError).accountable).toBeUndefined();
   });
+
+  describe('the request authorization flow (broker SPEC-005 part 7)', () => {
+    const LINK = { status: 'pending', url: 'https://platform.parafe.ai/authorize?code=K7QX-M2PD-9T', code: 'K7QX-M2PD-9T', expires_at: '2026-12-31T23:00:00.000Z' };
+    const refusal = (request_authorization?: unknown) => mapBrokerError(403, {
+      error: 'principal_insufficient', message: 'm', required_principal_level: 'authorized_passkey', principal_level: 'claimed',
+      principal_levels: ['none', 'claimed', 'authorized_passkey'], request_authorization, hint: 'h',
+    }) as ForbiddenError;
+
+    it('a refusal carries the link for the person, or that they declined', () => {
+      expect(refusal(LINK)).toMatchObject({
+        principal: { required: 'authorized_passkey', actual: 'claimed' }, hint: 'h',
+        requestAuthorization: { status: 'pending', url: LINK.url, code: LINK.code, expiresAt: LINK.expires_at },
+      });
+      expect(refusal({ status: 'declined' }).requestAuthorization).toEqual({ status: 'declined' });
+      for (const none of [undefined, null, 'x', { status: 'pending' }, { status: 'pending', url: 5, code: 'c' }, { status: 'later', url: 'u', code: 'c' }]) {
+        expect(refusal(none).requestAuthorization).toBeUndefined();
+      }
+    });
+
+    it('getRequestAuthorization() reads where it stands, without credentials', async () => {
+      respond = () => ({ status: 200, body: {
+        code: LINK.code, status: 'authorized', expires_at: LINK.expires_at, use_before: '2026-12-31T21:05:00.000Z',
+        organization: { name: 'SoHo Donuts', domain: 'sohodonuts.example', verified: true }, request: { scope: 'order', name: 'Place an order' },
+        agent: { agent_id: 'prf_agent_a', name: 'alex-assistant' }, accepts: ['passkey'],
+      } });
+      const status = await new ParafeClient({ brokerUrl: 'https://broker.test', apiKey: 'prf_key_live_test', retries: 0 }).getRequestAuthorization('../agents?x');
+      expect(calls[0]).toMatchObject({ url: 'https://broker.test/request-authorization/..%2Fagents%3Fx' });
+      expect(calls[0].headers ?? {}).not.toHaveProperty('Authorization');
+      expect(status).toEqual({
+        code: LINK.code, status: 'authorized', expiresAt: LINK.expires_at, useBefore: '2026-12-31T21:05:00.000Z',
+        organization: { name: 'SoHo Donuts', domain: 'sohodonuts.example', verified: true }, request: { scope: 'order', name: 'Place an order' },
+        agent: { agentId: 'prf_agent_a', name: 'alex-assistant' }, accepts: ['passkey'],
+      });
+    });
+
+    it('a consent token and a receipt say how and when the person authorized the request', async () => {
+      const client = await clientWithCredentials();
+      const principal = { type: 'personal', level: 'authorized_2fa', method: 'claim', authorized_at: '2026-12-31T21:00:00.000Z' };
+      expect((await client.verifyConsentLocally(await token({ initiator_principal: principal }), jwks)).initiatorPrincipal)
+        .toEqual({ type: 'personal', level: 'authorized_2fa', method: 'claim', authorizedAt: '2026-12-31T21:00:00.000Z' });
+      expect(await client.verifyConsentLocally(await token({ initiator_principal: { ...principal, authorized_at: 5 } }), jwks)).not.toHaveProperty('initiatorPrincipal');
+
+      const receipt = await new jose.SignJWT({ participants: {}, consent_tokens: [{ scope: 's', initiator_principal_level: 'authorized_2fa', authorized_at: principal.authorized_at }, { scope: 't' }] })
+        .setProtectedHeader({ alg: 'ES256' }).sign(broker.privateKey);
+      expect(decodeReceipt(receipt).consentTokens).toMatchObject([
+        { initiatorPrincipalLevel: 'authorized_2fa', authorizedAt: principal.authorized_at },
+        { initiatorPrincipalLevel: null, authorizedAt: null },
+      ]);
+    });
+  });
 });
